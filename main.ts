@@ -1,556 +1,1436 @@
-// Rubik's Cube solver: Kociemba's two-phase algorithm, original implementation.
-// Reads each cube from $MAKEFUN_INPUT_DIR/<id>/cube.txt (Kociemba facelet order),
-// writes the move string to $MAKEFUN_OUTPUT_DIR/<id>/solution.txt.
-// One program answers all 10 cubes in a single run. Deterministic: every
-// budget is a node count, never the clock, so two runs write identical bytes.
-//
-// Method: cubie model; phase 1 reaches the subgroup with oriented corners and
-// edges and the UD-slice edges in place (coordinates twist/flip/slice, with
-// combined pruning tables built at run time by breadth-first search); phase 2
-// solves inside the subgroup (coordinates corner/edge/slice permutation, with
-// combined pruning tables). Both phases search by iterative-deepening DFS.
-// Per cube: 10,000,000 search nodes, at most 1,000,000 for the first phase-2
-// attempt and 60,000 for later attempts. Pruning tables are rebuilt from
-// scratch on every run (about a second); no tables are shipped.
-//
-// Scoring (checker): a solved cube earns 200 + 800 * min(1, par/moves)^2,
-// par = scramble length - 2 (14..16), so short solutions matter.
-//
-// Node 22 runs this file as it is (plain JavaScript, no TypeScript syntax).
-// Only node:fs and node:path are used; nothing is read outside the input,
-// output and program directories, and the program never reads the clock.
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+// Upstream: cs0x7f/min2phase.js @ 0ba83a6177d816f72af1a45c9015349da597456a.
+// Adapted with node budgets, direct pruning lookups and endpoint search.
+/* min2phase.js, distributed under its MIT license.
+Copyright (c) 2023 Chen Shuang
 
-// Kociemba two-phase solver for the 3x3x3 cube -- original implementation.
-// Written from the algorithm's published description (Herbert Kociemba's
-// two-phase algorithm): cubie model, orientation/permutation coordinates,
-// pruning tables built at run time by breadth-first search, and IDA* search.
-// The cube/move definitions (facelet order, the 18 face turns) follow the
-// competition kit's published subject spec; the search itself is my own code.
-// No clock, no randomness: every budget is a node count, so two runs of the
-// same input produce byte-identical output.
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
 
-const FACES = 'URFDLB';
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
 
-// ---- Cube model -----------------------------------------------------------
-// Six face turns as cubie permutations. For a turn m, the cubie now at
-// position `to` came from position m.cp[to] (corners) / m.ep[to] (edges),
-// with orientation shifts m.co[to] / m.eo[to]. Positions:
-// corners URF UFL ULB UBR DFR DLF DBL DRB (0..7),
-// edges   UR UF UL UB DR DF DL DB FR FL BL BR (0..11).
-const BASIC = [
-  { cp: [3, 0, 1, 2, 4, 5, 6, 7], co: [0, 0, 0, 0, 0, 0, 0, 0], ep: [3, 0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11], eo: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }, // U
-  { cp: [4, 1, 2, 0, 7, 5, 6, 3], co: [2, 0, 0, 1, 1, 0, 0, 2], ep: [8, 1, 2, 3, 11, 5, 6, 7, 4, 9, 10, 0], eo: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }, // R
-  { cp: [1, 5, 2, 3, 0, 4, 6, 7], co: [1, 2, 0, 0, 2, 1, 0, 0], ep: [0, 9, 2, 3, 4, 8, 6, 7, 1, 5, 10, 11], eo: [0, 1, 0, 0, 0, 1, 0, 0, 1, 1, 0, 0] }, // F
-  { cp: [0, 1, 2, 3, 5, 6, 7, 4], co: [0, 0, 0, 0, 0, 0, 0, 0], ep: [0, 1, 2, 3, 5, 6, 7, 4, 8, 9, 10, 11], eo: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }, // D
-  { cp: [0, 2, 6, 3, 4, 1, 5, 7], co: [0, 1, 2, 0, 0, 2, 1, 0], ep: [0, 1, 10, 3, 4, 5, 9, 7, 8, 2, 6, 11], eo: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }, // L
-  { cp: [0, 1, 3, 7, 4, 5, 2, 6], co: [0, 0, 1, 2, 0, 0, 2, 1], ep: [0, 1, 2, 11, 4, 5, 6, 10, 8, 9, 3, 7], eo: [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 1] }, // B
-];
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+*/
+import {readFileSync, writeFileSync, mkdirSync, readdirSync} from 'node:fs';
+import {join} from 'node:path';
+const SEARCH_COMPLETE = Symbol('short solution or budget reached');
+"use strict";
 
-// The 18 moves: move m = face*3 + power, power 0 = quarter, 1 = half, 2 = counter-quarter.
-const MOVE_CP = []; const MOVE_CO = []; const MOVE_EP = []; const MOVE_EO = [];
-{
-  const idC = [0, 1, 2, 3, 4, 5, 6, 7]; const idE = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
-  const zC = [0, 0, 0, 0, 0, 0, 0, 0]; const zE = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-  for (let f = 0; f < 6; f++) {
-    let cp = idC.slice(); let co = zC.slice(); let ep = idE.slice(); let eo = zE.slice();
-    for (let p = 0; p < 3; p++) {
-      const b = BASIC[f];
-      const ncp = new Array(8); const nco = new Array(8);
-      const nep = new Array(12); const neo = new Array(12);
-      for (let i = 0; i < 8; i++) { ncp[i] = cp[b.cp[i]]; nco[i] = (co[b.cp[i]] + b.co[i]) % 3; }
-      for (let i = 0; i < 12; i++) { nep[i] = ep[b.ep[i]]; neo[i] = (eo[b.ep[i]] + b.eo[i]) % 2; }
-      cp = ncp; co = nco; ep = nep; eo = neo;
-      MOVE_CP.push(cp); MOVE_CO.push(co); MOVE_EP.push(ep); MOVE_EO.push(eo);
+var min2phase = (function() {
+	var USE_TWST_FLIP_PRUN = true;
+	var PARTIAL_INIT_LEVEL = 2;
+
+	var MAX_PRE_MOVES = 20;
+	var TRY_INVERSE = true;
+	var TRY_THREE_AXES = true;
+
+	var USE_CONJ_PRUN = USE_TWST_FLIP_PRUN;
+	var MIN_P1LENGTH_PRE = 7;
+	var MAX_DEPTH2 = 13;
+
+	var INVERSE_SOLUTION = 0x2;
+
+	function Search() {
+		this.move = [];
+		this.moveSol = [];
+
+		this.nodeUD = [];
+
+		this.valid1 = 0;
+		this.allowShorter = false;
+		this.cc = new CubieCube();
+		this.urfCubieCube = [];
+		this.urfCoordCube = [];
+		this.phase1Cubie = [];
+
+		this.preMoveCubes = [];
+		this.preMoves = [];
+		this.preMoveLen = 0;
+		this.maxPreMoves = 0;
+
+		this.isRec = false;
+		for (var i = 0; i < 21; i++) {
+			this.nodeUD[i] = new CoordCube();
+			this.phase1Cubie[i] = new CubieCube();
+		}
+		for (var i = 0; i < 6; i++) {
+			this.urfCubieCube[i] = new CubieCube();
+			this.urfCoordCube[i] = new CoordCube();
+		}
+		for (var i = 0; i < MAX_PRE_MOVES; i++) {
+			this.preMoveCubes[i + 1] = new CubieCube();
+		}
+	}
+
+	var Ux1 = 0;
+	var Ux2 = 1;
+	var Ux3 = 2;
+	var Rx1 = 3;
+	var Rx2 = 4;
+	var Rx3 = 5;
+	var Fx1 = 6;
+	var Fx2 = 7;
+	var Fx3 = 8;
+	var Dx1 = 9;
+	var Dx2 = 10;
+	var Dx3 = 11;
+	var Lx1 = 12;
+	var Lx2 = 13;
+	var Lx3 = 14;
+	var Bx1 = 15;
+	var Bx2 = 16;
+	var Bx3 = 17;
+
+	var N_MOVES = 18;
+	var N_MOVES2 = 10;
+	var N_FLIP = 2048;
+	var N_FLIP_SYM = 336;
+	var N_TWST = 2187;
+	var N_TWST_SYM = 324;
+	var N_PERM = 40320;
+	var N_PERM_SYM = 2768;
+	var N_MPERM = 24;
+	var N_SLICE = 495;
+	var N_COMB = 140;
+
+	var SYM_E2C_MAGIC = 0x00DDDD00;
+	var Cnk = [];
+	var fact = [1];
+	var move2str = [
+		"U ", "U2", "U'", "R ", "R2", "R'", "F ", "F2", "F'",
+		"D ", "D2", "D'", "L ", "L2", "L'", "B ", "B2", "B'"
+	];
+	var ud2std = [Ux1, Ux2, Ux3, Rx2, Fx2, Dx1, Dx2, Dx3, Lx2, Bx2, Rx1, Rx3, Fx1, Fx3, Lx1, Lx3, Bx1, Bx3];
+	var std2ud = [];
+	var ckmv2bit = [];
+	var urfMove = [
+		[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+		[6, 7, 8, 0, 1, 2, 3, 4, 5, 15, 16, 17, 9, 10, 11, 12, 13, 14],
+		[3, 4, 5, 6, 7, 8, 0, 1, 2, 12, 13, 14, 15, 16, 17, 9, 10, 11],
+		[2, 1, 0, 5, 4, 3, 8, 7, 6, 11, 10, 9, 14, 13, 12, 17, 16, 15],
+		[8, 7, 6, 2, 1, 0, 5, 4, 3, 17, 16, 15, 11, 10, 9, 14, 13, 12],
+		[5, 4, 3, 8, 7, 6, 2, 1, 0, 14, 13, 12, 17, 16, 15, 11, 10, 9]
+	];
+
+	{ // init util
+		for (var i = 0; i < 18; i++) {
+			std2ud[ud2std[i]] = i;
+		}
+		for (var i = 0; i < 10; i++) {
+			var ix = ~~(ud2std[i] / 3);
+			ckmv2bit[i] = 0;
+			for (var j = 0; j < 10; j++) {
+				var jx = ~~(ud2std[j] / 3);
+				ckmv2bit[i] |= ((ix == jx) || ((ix % 3 == jx % 3) && (ix >= jx)) ? 1 : 0) << j;
+			}
+		}
+		ckmv2bit[10] = 0;
+		for (var i = 0; i < 13; i++) {
+			Cnk[i] = [];
+			fact[i + 1] = fact[i] * (i + 1);
+			Cnk[i][0] = Cnk[i][i] = 1;
+			for (var j = 1; j < 13; j++) {
+				Cnk[i][j] = j <= i ? Cnk[i - 1][j - 1] + Cnk[i - 1][j] : 0;
+			}
+		}
+	}
+
+	function setPruning(table, index, value) {
+		table[index >> 3] ^= value << (index << 2); // index << 2 <=> (index & 7) << 2
+	}
+
+	function getPruning(table, index) {
+		return table[index >> 3] >> (index << 2) & 0xf; // index << 2 <=> (index & 7) << 2
+	}
+
+	function getPruningMax(maxValue, table, index) {
+		return Math.min(maxValue, table[index >> 3] >> (index << 2) & 0xf);
+	}
+
+	function hasZero(val) {
+		return ((val - 0x11111111) & ~val & 0x88888888) != 0;
+	}
+
+	function ESym2CSym(idx) {
+		return idx ^ (SYM_E2C_MAGIC >> ((idx & 0xf) << 1) & 3);
+	}
+
+	function getPermSymInv(idx, sym, isCorner) {
+		var idxi = PermInvEdgeSym[idx];
+		if (isCorner) {
+			idxi = ESym2CSym(idxi);
+		}
+		return idxi & 0xfff0 | SymMult[idxi & 0xf][sym];
+	}
+
+	function CubieCube() {
+		this.ca = [0, 1, 2, 3, 4, 5, 6, 7];
+		this.ea = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+	}
+
+	function setNPerm(arr, idx, n) {
+		n--;
+		var val = 0x76543210;
+		for (var i = 0; i < n; ++i) {
+			var p = fact[n - i];
+			var v = ~~(idx / p);
+			idx %= p;
+			v <<= 2;
+			arr[i] = arr[i] & 0xf0 | val >> v & 0xf;
+			var m = (1 << v) - 1;
+			val = (val & m) + (val >> 4 & ~m);
+		}
+		arr[n] = arr[n] & 0xf0 | val & 0xf;
+	}
+
+	function getNPerm(arr, n) {
+		var idx = 0,
+			val = 0x76543210;
+		for (var i = 0; i < n - 1; ++i) {
+			var v = (arr[i] & 0xf) << 2;
+			idx = (n - i) * idx + (val >> v & 0xf);
+			val -= 0x11111110 << v;
+		}
+		return idx;
+	}
+
+	function setNPermFull(arr, idx, n) {
+		arr[n - 1] = arr[n - 1] & 0xf0;
+		for (var i = n - 2; i >= 0; --i) {
+			arr[i] = arr[i] & 0xf0 | idx % (n - i);
+			idx = ~~(idx / (n - i));
+			for (var j = i + 1; j < n; ++j) {
+				if ((arr[j] & 0xf) >= (arr[i] & 0xf)) {
+					arr[j] += 1;
+				}
+			}
+		}
+	}
+
+	function getNPermFull(arr, n) {
+		var idx = 0;
+		for (var i = 0; i < n; ++i) {
+			idx *= n - i;
+			for (var j = i + 1; j < n; ++j) {
+				if ((arr[j] & 0xf) < (arr[i] & 0xf)) {
+					++idx;
+				}
+			}
+		}
+		return idx;
+	}
+
+	function getComb(arr, mask) {
+		var end = arr.length - 1;
+		var idxC = 0,
+			r = 4;
+		for (var i = end; i >= 0; i--) {
+			var perm = arr[i] & 0xf;
+			if ((perm & 0xc) == mask) {
+				idxC += Cnk[i][r--];
+			}
+		}
+		return idxC;
+	}
+
+	function setComb(arr, idxC, mask) {
+		var end = arr.length - 1;
+		var r = 4,
+			fill = end;
+		for (var i = end; i >= 0; i--) {
+			if (idxC >= Cnk[i][r]) {
+				idxC -= Cnk[i][r--];
+				arr[i] = arr[i] & 0xf0 | r | mask;
+			} else {
+				if ((fill & 0xc) == mask) {
+					fill -= 4;
+				}
+				arr[i] = arr[i] & 0xf0 | fill--;
+			}
+		}
+	}
+
+	function getNParity(idx, n) {
+		var p = 0;
+		for (var i = n - 2; i >= 0; i--) {
+			p ^= idx % (n - i);
+			idx = ~~(idx / (n - i));
+		}
+		return p & 1;
+	}
+	CubieCube.EdgeMult = function(a, b, prod) {
+		for (var ed = 0; ed < 12; ed++) {
+			prod.ea[ed] = a.ea[b.ea[ed] & 0xf] ^ (b.ea[ed] & 0x10);
+		}
+	}
+	CubieCube.CornMult = function(a, b, prod) {
+		for (var corn = 0; corn < 8; corn++) {
+			var ori = ((a.ca[b.ca[corn] & 0xf] >> 4) + (b.ca[corn] >> 4)) % 3;
+			prod.ca[corn] = a.ca[b.ca[corn] & 0xf] & 0xf | ori << 4;
+		}
+	}
+	CubieCube.CornMultFull = function(a, b, prod) {
+		for (var corn = 0; corn < 8; corn++) {
+			var oriA = a.ca[b.ca[corn] & 0xf] >> 4;
+			var oriB = b.ca[corn] >> 4;
+			var ori = oriA + ((oriA < 3) ? oriB : 6 - oriB);
+			ori = ori % 3 + ((oriA < 3) == (oriB < 3) ? 0 : 3);
+			prod.ca[corn] = a.ca[b.ca[corn] & 0xf] & 0xf | ori << 4;
+		}
+	}
+	CubieCube.CornConjugate = function(a, idx, b) {
+		var sinv = SymCube[SymMultInv[0][idx]];
+		var s = SymCube[idx];
+		for (var corn = 0; corn < 8; corn++) {
+			var oriA = sinv.ca[a.ca[s.ca[corn] & 0xf] & 0xf] >> 4;
+			var oriB = a.ca[s.ca[corn] & 0xf] >> 4;
+			var ori = (oriA < 3) ? oriB : (3 - oriB) % 3;
+			b.ca[corn] = sinv.ca[a.ca[s.ca[corn] & 0xf] & 0xf] & 0xf | ori << 4;
+		}
+	}
+	CubieCube.EdgeConjugate = function(a, idx, b) {
+		var sinv = SymCube[SymMultInv[0][idx]];
+		var s = SymCube[idx];
+		for (var ed = 0; ed < 12; ed++) {
+			b.ea[ed] = sinv.ea[a.ea[s.ea[ed] & 0xf] & 0xf] ^ (a.ea[s.ea[ed] & 0xf] & 0x10) ^ (s.ea[ed] & 0x10);
+		}
+	}
+	CubieCube.prototype.init = function(ca, ea) {
+		this.ca = ca.slice();
+		this.ea = ea.slice();
+		return this;
+	}
+	CubieCube.prototype.initCoord = function(cperm, twst, eperm, flip) {
+		setNPerm(this.ca, cperm, 8);
+		this.setTwst(twst);
+		setNPermFull(this.ea, eperm, 12);
+		this.setFlip(flip);
+		return this;
+	}
+	CubieCube.prototype.isEqual = function(c) {
+		for (var i = 0; i < 8; i++) {
+			if (this.ca[i] != c.ca[i]) {
+				return false;
+			}
+		}
+		for (var i = 0; i < 12; i++) {
+			if (this.ea[i] != c.ea[i]) {
+				return false;
+			}
+		}
+		return true;
+	}
+	CubieCube.prototype.setFlip = function(idx) {
+		var parity = 0;
+		for (var i = 10; i >= 0; i--, idx >>= 1) {
+			this.ea[i] = this.ea[i] & 0xf | (idx & 1) << 4;
+			parity ^= this.ea[i];
+		}
+		this.ea[11] = this.ea[11] & 0xf | parity & 0x10;
+	}
+	CubieCube.prototype.getFlip = function() {
+		var idx = 0;
+		for (var i = 0; i < 11; i++) {
+			idx = idx << 1 | this.ea[i] >> 4 & 1;
+		}
+		return idx;
+	}
+	CubieCube.prototype.getFlipSym = function() {
+		return FlipR2S[this.getFlip()];
+	}
+	CubieCube.prototype.setTwst = function(idx) {
+		var twst = 15;
+		for (var i = 6; i >= 0; i--, idx = ~~(idx / 3)) {
+			this.ca[i] = this.ca[i] & 0xf | idx % 3 << 4;
+			twst -= this.ca[i] >> 4;
+		}
+		this.ca[7] = this.ca[7] & 0xf | (twst % 3) << 4;
+	}
+	CubieCube.prototype.getTwst = function() {
+		var idx = 0;
+		for (var i = 0; i < 7; i++) {
+			idx += (idx << 1) + (this.ca[i] >> 4);
+		}
+		return idx;
+	}
+	CubieCube.prototype.getTwstSym = function() {
+		return TwstR2S[this.getTwst()];
+	}
+	CubieCube.prototype.setCPerm = function(idx) {
+		setNPerm(this.ca, idx, 8);
+	}
+	CubieCube.prototype.getCPerm = function() {
+		return getNPerm(this.ca, 8);
+	}
+	CubieCube.prototype.getCPermSym = function() {
+		return ESym2CSym(EPermR2S[getNPerm(this.ca, 8)]);
+	}
+	CubieCube.prototype.setEPerm = function(idx) {
+		setNPerm(this.ea, idx, 8);
+	}
+	CubieCube.prototype.getEPerm = function() {
+		return getNPerm(this.ea, 8);
+	}
+	CubieCube.prototype.getEPermSym = function() {
+		return EPermR2S[getNPerm(this.ea, 8)];
+	}
+	CubieCube.prototype.getSlice = function() {
+		return 494 - getComb(this.ea, 8);
+	}
+	CubieCube.prototype.setSlice = function(idx) {
+		setComb(this.ea, 494 - idx, 8);
+	}
+	CubieCube.prototype.getMPerm = function() {
+		return getNPermFull(this.ea, 12) % 24;
+	}
+	CubieCube.prototype.setMPerm = function(idx) {
+		setNPermFull(this.ea, idx, 12);
+	}
+	CubieCube.prototype.getCComb = function() {
+		return getComb(this.ca, 0);
+	}
+	CubieCube.prototype.setCComb = function(idx) {
+		setComb(this.ca, idx, 0);
+	}
+	CubieCube.prototype.URFConjugate = function() {
+		var temps = new CubieCube();
+		CubieCube.CornMult(CubieCube.urf2, this, temps);
+		CubieCube.CornMult(temps, CubieCube.urf1, this);
+		CubieCube.EdgeMult(CubieCube.urf2, this, temps);
+		CubieCube.EdgeMult(temps, CubieCube.urf1, this);
+	}
+	var cornerFacelet = [
+		[8, 9, 20],
+		[6, 18, 38],
+		[0, 36, 47],
+		[2, 45, 11],
+		[29, 26, 15],
+		[27, 44, 24],
+		[33, 53, 42],
+		[35, 17, 51]
+	];
+	var edgeFacelet = [
+		[5, 10],
+		[7, 19],
+		[3, 37],
+		[1, 46],
+		[32, 16],
+		[28, 25],
+		[30, 43],
+		[34, 52],
+		[23, 12],
+		[21, 41],
+		[50, 39],
+		[48, 14]
+	];
+	CubieCube.prototype.toFaceCube = function(cFacelet, eFacelet) {
+		cFacelet = cFacelet || cornerFacelet;
+		eFacelet = eFacelet || edgeFacelet;
+		var ts = "URFDLB";
+		var f = [];
+		for (var i = 0; i < 54; i++) {
+			f[i] = ts[~~(i / 9)];
+		}
+		for (var c = 0; c < 8; c++) {
+			var j = this.ca[c] & 0xf; // cornercubie with index j is at
+			var ori = this.ca[c] >> 4; // Orientation of this cubie
+			for (var n = 0; n < 3; n++)
+				f[cFacelet[c][(n + ori) % 3]] = ts[~~(cFacelet[j][n] / 9)];
+		}
+		for (var e = 0; e < 12; e++) {
+			var j = this.ea[e] & 0xf; // edgecubie with index j is at edgeposition
+			var ori = this.ea[e] >> 4; // Orientation of this cubie
+			for (var n = 0; n < 2; n++)
+				f[eFacelet[e][(n + ori) % 2]] = ts[~~(eFacelet[j][n] / 9)];
+		}
+		return f.join("");
+	}
+	CubieCube.prototype.invFrom = function(cc) {
+		for (var edge = 0; edge < 12; edge++) {
+			this.ea[cc.ea[edge] & 0xf] = edge & 0xf | cc.ea[edge] & 0x10;
+		}
+		for (var corn = 0; corn < 8; corn++) {
+			this.ca[cc.ca[corn] & 0xf] = corn | 0x40 >> (cc.ca[corn] >> 4) & 0x30;
+		}
+		return this;
+	}
+	CubieCube.prototype.fromFacelet = function(facelet, cFacelet, eFacelet) {
+		cFacelet = cFacelet || cornerFacelet;
+		eFacelet = eFacelet || edgeFacelet;
+		var count = 0;
+		var f = [];
+		var centers = facelet[4] + facelet[13] + facelet[22] + facelet[31] + facelet[40] + facelet[49];
+		for (var i = 0; i < 54; ++i) {
+			f[i] = centers.indexOf(facelet[i]);
+			if (f[i] == -1) {
+				return -1;
+			}
+			count += 1 << (f[i] << 2);
+		}
+		if (count != 0x999999) {
+			return -1;
+		}
+		var col1, col2, i, j, ori;
+		for (i = 0; i < 8; ++i) {
+			for (ori = 0; ori < 3; ++ori)
+				if (f[cFacelet[i][ori]] == 0 || f[cFacelet[i][ori]] == 3)
+					break;
+			col1 = f[cFacelet[i][(ori + 1) % 3]];
+			col2 = f[cFacelet[i][(ori + 2) % 3]];
+			for (j = 0; j < 8; ++j) {
+				if (col1 == ~~(cFacelet[j][1] / 9) && col2 == ~~(cFacelet[j][2] / 9)) {
+					this.ca[i] = j | ori % 3 << 4;
+					break;
+				}
+			}
+		}
+		for (i = 0; i < 12; ++i) {
+			for (j = 0; j < 12; ++j) {
+				if (f[eFacelet[i][0]] == ~~(eFacelet[j][0] / 9) && f[eFacelet[i][1]] == ~~(eFacelet[j][1] / 9)) {
+					this.ea[i] = j;
+					break;
+				}
+				if (f[eFacelet[i][0]] == ~~(eFacelet[j][1] / 9) && f[eFacelet[i][1]] == ~~(eFacelet[j][0] / 9)) {
+					this.ea[i] = j | 0x10;
+					break;
+				}
+			}
+		}
+	}
+
+	function CoordCube() {
+		this.twst = 0;
+		this.flip = 0;
+		this.slice = 0;
+		this.prun = 0;
+		this.twstc = 0;
+		this.flipc = 0;
+	}
+	CoordCube.prototype.set = function(node) {
+		this.twst = node.twst;
+		this.flip = node.flip;
+		this.slice = node.slice;
+		this.prun = node.prun;
+		if (USE_CONJ_PRUN) {
+			this.twstc = node.twstc;
+			this.flipc = node.flipc;
+		}
+	}
+	    // Expand the small symmetry-reduced tables once. DFS can then use direct
+    // typed-array lookups without mapping child states into symmetry frames.
+    const rawTwistMoves = new Uint16Array(2187*18);
+    const rawFlipMoves = new Uint16Array(2048*18);
+    const rawSliceMoves = new Uint16Array(495*18);
+    const rawTwistFlip = new Uint8Array(2187*2048);
+    const rawTwistSlice = new Uint8Array(2187*495);
+    const rawFlipSlice = new Uint8Array(2048*495);
+    const twistRaw = new Uint16Array(324*8);
+    function expandPhaseOne() {
+        rawSliceMoves.set(SliceMove);
+        for (let t=0;t<2187;t++) {
+            const ts=TwstR2S[t], rep=ts>>3, sym=ts&7;
+            for(let m=0;m<18;m++) rawTwistMoves[t*18+m]=twistRaw[TwstMove[rep*18+Sym8Move[m*8+sym]]^sym];
+            for(let slice=0;slice<495;slice++) rawTwistSlice[t*495+slice]=getPruningMax(SliceTwstPrunMax,SliceTwstPrun,rep*495+SliceConj[slice*8+sym]);
+            for(let f=0;f<2048;f++) rawTwistFlip[t*2048+f]=getPruningMax(TwstFlipPrunMax,TwstFlipPrun,rep*2048+FlipS2RF[FlipR2S[f]^sym]);
+        }
+        for (let f=0;f<2048;f++) {
+            const fs=FlipR2S[f], rep=fs>>3, sym=fs&7;
+            for(let m=0;m<18;m++) rawFlipMoves[f*18+m]=FlipS2RF[FlipMove[rep*18+Sym8Move[m*8+sym]]^sym];
+            for(let slice=0;slice<495;slice++) rawFlipSlice[f*495+slice]=getPruningMax(SliceFlipPrunMax,SliceFlipPrun,rep*495+SliceConj[slice*8+sym]);
+        }
     }
-  }
-}
-const moveName = (m) => FACES[(m / 3) | 0] + ['', '2', "'"][m % 3];
-const invMove = (m) => ((m / 3) | 0) * 3 + (2 - (m % 3));
+    CoordCube.prototype.setWithPrun = function(cc, depth) {
+        this.twst=cc.getTwst();
+        this.flip=cc.getFlip();
+        this.slice=cc.getSlice();
+        this.prun=Math.max(rawTwistSlice[this.twst*495+this.slice],rawFlipSlice[this.flip*495+this.slice],rawTwistFlip[this.twst*2048+this.flip]);
+        if(this.prun>depth) return false;
+        const transformed=new CubieCube();
+        CubieCube.CornConjugate(cc,1,transformed);
+        CubieCube.EdgeConjugate(cc,1,transformed);
+        this.twstc=transformed.getTwst();
+        this.flipc=transformed.getFlip();
+        this.prun=Math.max(this.prun,rawTwistFlip[this.twstc*2048+this.flipc]);
+        return this.prun<=depth;
+    };
+    CoordCube.prototype.doMovePrun = function(parent,m) {
+        this.twst=rawTwistMoves[parent.twst*18+m];
+        this.flip=rawFlipMoves[parent.flip*18+m];
+        this.slice=rawSliceMoves[parent.slice*18+m];
+        this.prun=Math.max(rawTwistSlice[this.twst*495+this.slice],rawFlipSlice[this.flip*495+this.slice],rawTwistFlip[this.twst*2048+this.flip]);
+        return this.prun;
+    };
+    CoordCube.prototype.doMovePrunConj = function(parent,move) {
+        const m=SymMove[3][move];
+        this.twstc=rawTwistMoves[parent.twstc*18+m];
+        this.flipc=rawFlipMoves[parent.flipc*18+m];
+        return rawTwistFlip[this.twstc*2048+this.flipc];
+    };
 
-// ---- Facelets -------------------------------------------------------------
-// Facelet index = 9 * face(U=0,R=1,F=2,D=3,L=4,B=5) + position(0..8), row-major.
-const FL = (face, n) => 9 * FACES.indexOf(face) + n - 1;
-const CORNER_FACELET = [
-  [FL('U', 9), FL('R', 1), FL('F', 3)], [FL('U', 7), FL('F', 1), FL('L', 3)],
-  [FL('U', 1), FL('L', 1), FL('B', 3)], [FL('U', 3), FL('B', 1), FL('R', 3)],
-  [FL('D', 3), FL('F', 9), FL('R', 7)], [FL('D', 1), FL('L', 9), FL('F', 7)],
-  [FL('D', 7), FL('B', 9), FL('L', 7)], [FL('D', 9), FL('R', 9), FL('B', 7)],
-];
-const EDGE_FACELET = [
-  [FL('U', 6), FL('R', 2)], [FL('U', 8), FL('F', 2)], [FL('U', 4), FL('L', 2)], [FL('U', 2), FL('B', 2)],
-  [FL('D', 6), FL('R', 8)], [FL('D', 2), FL('F', 8)], [FL('D', 4), FL('L', 8)], [FL('D', 8), FL('B', 8)],
-  [FL('F', 6), FL('R', 4)], [FL('F', 4), FL('L', 6)], [FL('B', 6), FL('L', 4)], [FL('B', 4), FL('R', 6)],
-];
-const CORNER_COLOR = ['URF', 'UFL', 'ULB', 'UBR', 'DFR', 'DLF', 'DBL', 'DRB'];
-const EDGE_COLOR = ['UR', 'UF', 'UL', 'UB', 'DR', 'DF', 'DL', 'DB', 'FR', 'FL', 'BL', 'BR'];
+    Search.prototype.solution = function(facelets, maxDepth, probeMax, probeMin, verbose, firstAxisFilter, lastAxisFilter) {
+		initPrunTables();
+		var check = this.verify(facelets);
+		if (check != 0) {
+			return "Error " + Math.abs(check);
+		}
+		if (maxDepth === undefined) {
+			maxDepth = 21;
+		}
+		if (probeMax === undefined) {
+			probeMax = 1e9;
+		}
+		if (probeMin === undefined) {
+			probeMin = 0;
+		}
+		if (verbose === undefined) {
+			verbose = 0;
+		}
+		this.sol = maxDepth + 1;
+		this.probe = 0;
+		this.probeMax = probeMax;
+		this.probeMin = Math.min(probeMin, probeMax);
+		this.verbose = verbose;
+		this.moveSol = null;
+		this.isRec = false;
+		this.firstFilters = [0, 0, 0, 0, 0, 0];
+		this.lastFilters = [0, 0, 0, 0, 0, 0];
+		for (var i = 0; i < 3; i++) {
+			if (firstAxisFilter !== undefined) {
+				this.firstFilters[i] |= 0xe07 << (~~(urfMove[(3 - i) % 3][firstAxisFilter * 3] / 3)) * 3;
+				this.lastFilters[i + 3] |= 0xe07 << (~~(urfMove[(3 - i) % 3][firstAxisFilter * 3] / 3)) * 3;
+			}
+			if (lastAxisFilter !== undefined) {
+				this.lastFilters[i] |= 0xe07 << (~~(urfMove[(3 - i) % 3][lastAxisFilter * 3] / 3)) * 3;
+				this.firstFilters[i + 3] |= 0xe07 << (~~(urfMove[(3 - i) % 3][lastAxisFilter * 3] / 3)) * 3;
+			}
+		}
+		this.initSearch();
+		return this.search();
+	}
 
-function cubeFromFacelets(s) {
-  if (typeof s !== 'string' || !/^[URFDLB]{54}$/.test(s)) return null;
-  for (let i = 0; i < 6; i++) if (s[9 * i + 4] !== FACES[i]) return null;
-  const cp = new Array(8); const co = new Array(8);
-  const ep = new Array(12); const eo = new Array(12);
-  const seenC = new Set(); const seenE = new Set();
-  for (let i = 0; i < 8; i++) {
-    let ori = 0;
-    while (ori < 3 && s[CORNER_FACELET[i][ori]] !== 'U' && s[CORNER_FACELET[i][ori]] !== 'D') ori++;
-    if (ori === 3) return null;
-    const col1 = s[CORNER_FACELET[i][(ori + 1) % 3]];
-    const col2 = s[CORNER_FACELET[i][(ori + 2) % 3]];
-    const j = CORNER_COLOR.findIndex((cc) => cc[0] === s[CORNER_FACELET[i][ori]] && cc[1] === col1 && cc[2] === col2);
-    if (j < 0 || seenC.has(j)) return null;
-    seenC.add(j); cp[i] = j; co[i] = ori;
-  }
-  for (let i = 0; i < 12; i++) {
-    const a = s[EDGE_FACELET[i][0]]; const b = s[EDGE_FACELET[i][1]];
-    let j = EDGE_COLOR.findIndex((ec) => ec[0] === a && ec[1] === b);
-    let o = 0;
-    if (j < 0) { j = EDGE_COLOR.findIndex((ec) => ec[0] === b && ec[1] === a); o = 1; }
-    if (j < 0 || seenE.has(j)) return null;
-    seenE.add(j); ep[i] = j; eo[i] = o;
-  }
-  return { cp, co, ep, eo };
-}
+	Search.prototype.initSearch = function() {
+		this.conjMask = (TRY_INVERSE ? 0 : 0x38) | (TRY_THREE_AXES ? 0 : 0x36);
+		this.maxPreMoves = this.conjMask > 7 ? 0 : MAX_PRE_MOVES;
 
-function cubeToFacelets(c) {
-  const out = new Array(54);
-  for (let i = 0; i < 6; i++) out[9 * i + 4] = FACES[i];
-  for (let i = 0; i < 8; i++) for (let n = 0; n < 3; n++) out[CORNER_FACELET[i][(n + c.co[i]) % 3]] = CORNER_COLOR[c.cp[i]][n];
-  for (let i = 0; i < 12; i++) for (let n = 0; n < 2; n++) out[EDGE_FACELET[i][(n + c.eo[i]) % 2]] = EDGE_COLOR[c.ep[i]][n];
-  return out.join('');
-}
+		for (var i = 0; i < 6; i++) {
+			this.urfCubieCube[i].init(this.cc.ca, this.cc.ea);
+			this.urfCoordCube[i].setWithPrun(this.urfCubieCube[i], 20);
+			this.cc.URFConjugate();
+			if (i % 3 == 2) {
+				var tmp = new CubieCube().invFrom(this.cc);
+				this.cc.init(tmp.ca, tmp.ea);
+			}
+		}
+	}
 
-function applyMove(c, m) {
-  const cp = MOVE_CP[m]; const co = MOVE_CO[m]; const ep = MOVE_EP[m]; const eo = MOVE_EO[m];
-  const ncp = new Array(8); const nco = new Array(8);
-  const nep = new Array(12); const neo = new Array(12);
-  for (let i = 0; i < 8; i++) { ncp[i] = c.cp[cp[i]]; nco[i] = (c.co[cp[i]] + co[i]) % 3; }
-  for (let i = 0; i < 12; i++) { nep[i] = c.ep[ep[i]]; neo[i] = (c.eo[ep[i]] + eo[i]) % 2; }
-  return { cp: ncp, co: nco, ep: nep, eo: neo };
-}
+	Search.prototype.next = function(probeMax, probeMin, verbose) {
+		this.probe = 0;
+		this.probeMax = probeMax;
+		this.probeMin = Math.min(probeMin, probeMax);
+		this.moveSol = null;
+		this.isRec = true;
+		this.verbose = verbose;
+		return this.search();
+	}
 
-function applyMoves(c, moves) {
-  let cur = c;
-  for (const m of moves) cur = applyMove(cur, m);
-  return cur;
-}
+	Search.prototype.verify = function(facelets) {
+		if (this.cc.fromFacelet(facelets) == -1) {
+			return -1;
+		}
+		var sum = 0;
+		var edgeMask = 0;
+		for (var e = 0; e < 12; e++) {
+			edgeMask |= 1 << (this.cc.ea[e] & 0xf);
+			sum ^= this.cc.ea[e] >> 4;
+		}
+		if (edgeMask != 0xfff) {
+			return -2; // missing edges
+		}
+		if (sum != 0) {
+			return -3;
+		}
+		var cornMask = 0;
+		sum = 0;
+		for (var c = 0; c < 8; c++) {
+			cornMask |= 1 << (this.cc.ca[c] & 0xf);
+			sum += this.cc.ca[c] >> 4;
+		}
+		if (cornMask != 0xff) {
+			return -4; // missing corners
+		}
+		if (sum % 3 != 0) {
+			return -5; // twisted corner
+		}
+		if ((getNParity(getNPermFull(this.cc.ea, 12), 12) ^ getNParity(this.cc.getCPerm(), 8)) != 0) {
+			return -6; // parity error
+		}
+		return 0; // cube ok
+	}
 
-function isSolved(c) {
-  for (let i = 0; i < 8; i++) if (c.cp[i] !== i || c.co[i] !== 0) return false;
-  for (let i = 0; i < 12; i++) if (c.ep[i] !== i || c.eo[i] !== 0) return false;
-  return true;
-}
+	Search.prototype.phase1PreMoves = function(maxl, lm, cc) {
+        if (--this.remaining <= 0 && (this.moveSol !== null || this.bounded)) throw SEARCH_COMPLETE;
 
-// ---- Coordinates ----------------------------------------------------------
-// twist: corner orientation, 3^7 = 2187. flip: edge orientation, 2^11 = 2048.
-// slice: positions of the 4 UD-slice edges (FR,FL,BL,BR = edges 8..11), C(12,4) = 495.
-// cornPerm: permutation of the 8 corners, 8! = 40320.
-// edgePerm: permutation of the 8 U/D edges in the U/D slots, 8! = 40320.
-// slicePerm: permutation of the 4 slice edges in the slice slots, 4! = 24.
-const FACT = [1, 1, 2, 6, 24, 120, 720, 5040, 40320];
-const BINOM = [];
-for (let n = 0; n <= 12; n++) {
-  BINOM.push([]);
-  for (let k = 0; k <= 12; k++) BINOM[n][k] = (k > n) ? 0 : (k === 0 || k === n) ? 1 : BINOM[n - 1][k - 1] + BINOM[n - 1][k];
-}
-const POW3 = [1, 3, 9, 27, 81, 243, 729];
+		if (maxl == this.maxPreMoves - 1 && (this.lastFilter >> lm & 1) != 0) {
+			return 1;
+		}
+		this.preMoveLen = this.maxPreMoves - maxl;
+		if (this.isRec ? (this.depth1 == this.length1 - this.preMoveLen) :
+			(this.preMoveLen == 0 || (0x36FB7 >> lm & 1) == 0)) {
+			this.depth1 = this.length1 - this.preMoveLen;
+			this.phase1Cubie[0].init(cc.ca, cc.ea) /* = cc*/ ;
+			this.allowShorter = this.depth1 == MIN_P1LENGTH_PRE && this.preMoveLen != 0;
 
-function twistOf(co) {
-  let t = 0;
-  for (let i = 0; i < 7; i++) t += co[i] * POW3[6 - i];
-  return t;
-}
-function coOfTwist(t) {
-  const co = new Array(8);
-  let sum = 0;
-  for (let i = 6; i >= 0; i--) { co[i] = t % 3; sum += co[i]; t = (t / 3) | 0; }
-  co[7] = (3 - (sum % 3)) % 3;
-  return co;
-}
-function flipOf(eo) {
-  let f = 0;
-  for (let i = 0; i < 11; i++) f += eo[i] * (1 << (10 - i));
-  return f;
-}
-function eoOfFlip(f) {
-  const eo = new Array(12);
-  let sum = 0;
-  for (let i = 10; i >= 0; i--) { eo[i] = (f >> (10 - i)) & 1; sum += eo[i]; }
-  eo[11] = sum % 2;
-  return eo;
-}
-function sliceOf(ep) {
-  // Rank of the 4 slice-edge slots via the combinatorial number system.
-  let rank = 0; let k = 0;
-  for (let i = 0; i < 12; i++) {
-    if (ep[i] >= 8) { rank += BINOM[i][k + 1]; k++; }
-  }
-  return 494 - rank;
-}
-function epOfSlice(s) {
-  let rank = 494 - s;
-  const pos = new Array(4);
-  let k = 4;
-  for (let j = 3; j >= 0; j--) {
-    let n = 11;
-    while (BINOM[n][k] > rank) n--;
-    pos[j] = n; rank -= BINOM[n][k]; k--;
-  }
-  const ep = new Array(12);
-  const rest = [0, 1, 2, 3, 4, 5, 6, 7];
-  let ri = 0; let si = 0;
-  for (let i = 0; i < 12; i++) {
-    if (si < 4 && pos[si] === i) { ep[i] = 8 + si; si++; }
-    else { ep[i] = rest[ri]; ri++; }
-  }
-  return ep;
-}
-function permOf(arr, n) {
-  // Lehmer code of a permutation of 0..n-1.
-  let p = 0;
-  for (let i = 0; i < n; i++) {
-    let c = 0;
-    for (let j = i + 1; j < n; j++) if (arr[j] < arr[i]) c++;
-    p += c * FACT[n - 1 - i];
-  }
-  return p;
-}
-function arrOfPerm(p, n) {
-  const avail = [];
-  for (let i = 0; i < n; i++) avail.push(i);
-  const arr = new Array(n);
-  for (let i = 0; i < n; i++) {
-    const f = FACT[n - 1 - i];
-    const idx = (p / f) | 0;
-    arr[i] = avail[idx]; avail.splice(idx, 1); p %= f;
-  }
-  return arr;
-}
-function cornPermOf(cp) { return permOf(cp, 8); }
-function edgePermOf(ep) { return permOf(ep.slice(0, 8), 8); }
-function slicePermOf(ep) { return permOf(ep.slice(8, 12).map((v) => v - 8), 4); }
+			if (this.nodeUD[this.depth1 + 1].setWithPrun(cc, this.depth1) &&
+				this.phase1(this.nodeUD[this.depth1 + 1], this.depth1, -1) == 0) {
+				return 0;
+			}
+		}
 
-// ---- Move tables ----------------------------------------------------------
-// twistMove[t*18+m], flipMove[f*18+m], sliceMove[s*18+m]: phase-1 coordinates.
-// cornMove[p*10+k], edgeMove[p*10+k], slicePermMove[p*10+k]: phase-2 coordinates
-// (k indexes the 10 phase-2 moves P2 below).
-const P2 = [0, 1, 2, 9, 10, 11, 4, 13, 7, 16]; // U U2 U' D D2 D' R2 L2 F2 B2
-const P2_FACE = P2.map((m) => (m / 3) | 0);
+		if (maxl == 0 || this.preMoveLen + MIN_P1LENGTH_PRE >= this.length1) {
+			return 1;
+		}
 
-let T = null; // tables, built once by buildTables()
+		var skipMoves = 0;
+		if (maxl == 1 || this.preMoveLen + 1 + MIN_P1LENGTH_PRE >= this.length1) { //last pre move
+			skipMoves |= 0x36FB7; // 11 0110 1111 1011 0111
+		}
 
-function buildTables() {
-  if (T) return T;
-  const twistMove = new Int16Array(2187 * 18);
-  const flipMove = new Int16Array(2048 * 18);
-  const sliceMove = new Int16Array(495 * 18);
-  const idC = [0, 1, 2, 3, 4, 5, 6, 7];
-  const idE = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
-  const zC = [0, 0, 0, 0, 0, 0, 0, 0];
-  const zE = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-  for (let t = 0; t < 2187; t++) {
-    const co = coOfTwist(t);
-    for (let m = 0; m < 18; m++) {
-      const cp = MOVE_CP[m]; const mc = MOVE_CO[m];
-      const nco = new Array(8);
-      for (let i = 0; i < 8; i++) nco[i] = (co[cp[i]] + mc[i]) % 3;
-      twistMove[t * 18 + m] = twistOf(nco);
-    }
-  }
-  for (let f = 0; f < 2048; f++) {
-    const eo = eoOfFlip(f);
-    for (let m = 0; m < 18; m++) {
-      const ep = MOVE_EP[m]; const me = MOVE_EO[m];
-      const neo = new Array(12);
-      for (let i = 0; i < 12; i++) neo[i] = (eo[ep[i]] + me[i]) % 2;
-      flipMove[f * 18 + m] = flipOf(neo);
-    }
-  }
-  for (let s = 0; s < 495; s++) {
-    const ep = epOfSlice(s);
-    for (let m = 0; m < 18; m++) {
-      const mp = MOVE_EP[m];
-      const nep = new Array(12);
-      for (let i = 0; i < 12; i++) nep[i] = ep[mp[i]];
-      sliceMove[s * 18 + m] = sliceOf(nep);
-    }
-  }
-  const cornMove = new Int32Array(40320 * 10);
-  const edgeMove = new Int32Array(40320 * 10);
-  const slicePermMove = new Int16Array(24 * 10);
-  for (let p = 0; p < 40320; p++) {
-    const cp = arrOfPerm(p, 8);
-    for (let k = 0; k < 10; k++) {
-      const m = P2[k]; const mp = MOVE_CP[m];
-      const ncp = new Array(8);
-      for (let i = 0; i < 8; i++) ncp[i] = cp[mp[i]];
-      cornMove[p * 10 + k] = permOf(ncp, 8);
-    }
-  }
-  for (let p = 0; p < 40320; p++) {
-    const perm = arrOfPerm(p, 8);
-    const ep = perm.concat([8, 9, 10, 11]);
-    for (let k = 0; k < 10; k++) {
-      const m = P2[k]; const mp = MOVE_EP[m];
-      const nep = new Array(12);
-      for (let i = 0; i < 12; i++) nep[i] = ep[mp[i]];
-      edgeMove[p * 10 + k] = permOf(nep.slice(0, 8), 8);
-    }
-  }
-  for (let p = 0; p < 24; p++) {
-    const perm = arrOfPerm(p, 4);
-    const ep = [0, 1, 2, 3, 4, 5, 6, 7].concat(perm.map((v) => v + 8));
-    for (let k = 0; k < 10; k++) {
-      const m = P2[k]; const mp = MOVE_EP[m];
-      const nep = new Array(12);
-      for (let i = 0; i < 12; i++) nep[i] = ep[mp[i]];
-      slicePermMove[p * 10 + k] = permOf(nep.slice(8, 12).map((v) => v - 8), 4);
-    }
-  }
+		lm = ~~(lm / 3) * 3;
+		for (var m = 0; m < 18; m++) {
+			if (m == lm || m == lm - 9 || m == lm + 9) {
+				m += 2;
+				continue;
+			}
+			if (this.isRec && m != this.preMoves[this.maxPreMoves - maxl] || (skipMoves & 1 << m) != 0) {
+				continue;
+			}
+			CubieCube.CornMult(moveCube[m], cc, this.preMoveCubes[maxl]);
+			CubieCube.EdgeMult(moveCube[m], cc, this.preMoveCubes[maxl]);
+			this.preMoves[this.maxPreMoves - maxl] = m;
+			var ret = this.phase1PreMoves(maxl - 1, m, this.preMoveCubes[maxl]);
+			if (ret == 0) {
+				return 0;
+			}
+		}
+		return 1;
+	}
 
-  // ---- Pruning tables (breadth-first search from solved) ------------------
-  function bfsPair(nA, nB, moveA, moveB, nMoves) {
-    const N = nA * nB;
-    const depth = new Int8Array(N).fill(-1);
-    const queue = new Int32Array(N);
-    depth[0] = 0; queue[0] = 0;
-    let qh = 0; let qt = 1;
-    while (qh < qt) {
-      const s = queue[qh++];
-      const a = (s / nB) | 0; const b = s % nB;
-      const d = depth[s] + 1;
-      const baseA = a * nMoves; const baseB = b * nMoves;
-      for (let m = 0; m < nMoves; m++) {
-        const ns = moveA[baseA + m] * nB + moveB[baseB + m];
-        if (depth[ns] < 0) { depth[ns] = d; queue[qt++] = ns; }
-      }
-    }
-    return depth;
-  }
-  function bfsSingle(n, move, nMoves) {
-    const depth = new Int8Array(n).fill(-1);
-    const queue = new Int32Array(n);
-    depth[0] = 0; queue[0] = 0;
-    let qh = 0; let qt = 1;
-    while (qh < qt) {
-      const s = queue[qh++];
-      const d = depth[s] + 1;
-      const base = s * nMoves;
-      for (let m = 0; m < nMoves; m++) {
-        const ns = move[base + m];
-        if (depth[ns] < 0) { depth[ns] = d; queue[qt++] = ns; }
-      }
-    }
-    return depth;
-  }
-  const sliceTwistPrun = bfsPair(495, 2187, sliceMove, twistMove, 18);
-  const sliceFlipPrun = bfsPair(495, 2048, sliceMove, flipMove, 18);
-  // ---- Combined phase-2 pruning tables ------------------------------------
-  const sliceCornPrun = bfsPair(24, 40320, slicePermMove, cornMove, 10);
-  const sliceEdgePrun = bfsPair(24, 40320, slicePermMove, edgeMove, 10);
-  T = { twistMove, flipMove, sliceMove, cornMove, edgeMove, slicePermMove, sliceTwistPrun, sliceFlipPrun, sliceCornPrun, sliceEdgePrun };
-  return T;
-}
+	Search.prototype.search = function() {
+		for (this.length1 = this.isRec ? this.length1 : 0; this.length1 < this.sol; this.length1++) {
+			for (this.urfIdx = this.isRec ? this.urfIdx : 0; this.urfIdx < 6; this.urfIdx++) {
+				if ((this.conjMask & 1 << this.urfIdx) != 0) {
+					continue;
+				}
+				this.firstFilter = this.firstFilters[this.urfIdx];
+				this.lastFilter = this.lastFilters[this.urfIdx];
+				if (this.phase1PreMoves(this.maxPreMoves, -30, this.urfCubieCube[this.urfIdx], 0) == 0) {
+					return this.moveSol == null ? "Error 8" : this.moveSol;
+				}
+			}
+		}
+		return this.moveSol == null ? "Error 7" : this.moveSol;
+	}
 
-// ---- Search ---------------------------------------------------------------
-// Budgets are node counts (deterministic). `S` is the per-solve state.
-const ABORT = Symbol('abort'); // the cube's whole node budget is spent
-const SKIP = Symbol('skip');   // this one phase-2 attempt exceeded its cap
+	Search.prototype.initPhase2Pre = function() {
+		this.isRec = false;
+		if (this.probe >= (this.moveSol == null ? this.probeMax : this.probeMin)) {
+			return 0;
+		}
+		++this.probe;
 
-function h1Of(tw, fl, sl) {
-  const a = T.sliceTwistPrun[sl * 2187 + tw];
-  const b = T.sliceFlipPrun[sl * 2048 + fl];
-  return a > b ? a : b;
-}
-function h2Of(cp, ep, sp) {
-  const a = T.sliceCornPrun[sp * 40320 + cp];
-  const b = T.sliceEdgePrun[sp * 40320 + ep];
-  return a > b ? a : b;
-}
+		for (var i = this.valid1; i < this.depth1; i++) {
+			CubieCube.CornMult(this.phase1Cubie[i], moveCube[this.move[i]], this.phase1Cubie[i + 1]);
+			CubieCube.EdgeMult(this.phase1Cubie[i], moveCube[this.move[i]], this.phase1Cubie[i + 1]);
+		}
+		this.valid1 = this.depth1;
 
-// Same-face / opposite-face canonicalisation: faces U=0 R=1 F=2 D=3 L=4 B=5;
-// opposite pairs (0,3),(1,4),(2,5). After a move on face f, the next move may
-// not be on f, and may not be on the opposite face when that face has the
-// smaller index (U before D, R before L, F before B) -- commuting moves are
-// tried in one order only.
-function faceBlocked(prevFace, face) {
-  if (face === prevFace) return true;
-  if (prevFace === 3 && face === 0) return true;
-  if (prevFace === 4 && face === 1) return true;
-  if (prevFace === 5 && face === 2) return true;
-  return false;
-}
+		var ret = this.initPhase2(this.phase1Cubie[this.depth1]);
+		if (ret == 0 || this.preMoveLen == 0 || ret == 2) {
+			return ret;
+		}
 
-// Phase-2 IDA*: coords (cp, ep, sp), depth limit `lim`, at most `cap` nodes
-// for this attempt (Infinity: no per-attempt cap). Returns the move list
-// (indices into P2) or null. `S` carries the shared node counter and budget.
-function searchPhase2(S, cp, ep, sp, lim, cap) {
-  const start = S.nodes;
-  const moves = [];
-  function dfs(c, e, s, depth, prevFace, dl) {
-    if (++S.nodes > S.budget) throw ABORT;
-    if (S.nodes - start > cap) throw SKIP;
-    S.n2++;
-    const h = h2Of(c, e, s);
-    if (h === 0) return true;
-    if (depth + h > dl) return false;
-    for (let k = 0; k < 10; k++) {
-      const face = P2_FACE[k];
-      if (faceBlocked(prevFace, face)) continue;
-      moves.push(k);
-      if (dfs(T.cornMove[c * 10 + k], T.edgeMove[e * 10 + k], T.slicePermMove[s * 10 + k], depth + 1, face, dl)) return true;
-      moves.pop();
-    }
-    return false;
-  }
-  const startH = h2Of(cp, ep, sp);
-  for (let d = startH; d <= lim; d++) {
-    moves.length = 0;
-    if (dfs(cp, ep, sp, 0, -1, d)) return moves.slice();
-    if (S.nodes > S.budget) throw ABORT;
-    if (S.nodes - start > cap) throw SKIP;
-  }
-  return null;
-}
+		var m = ~~(this.preMoves[this.preMoveLen - 1] / 3) * 3 + 1;
+		CubieCube.CornMult(moveCube[m], this.phase1Cubie[this.depth1], this.phase1Cubie[this.depth1 + 1]);
+		CubieCube.EdgeMult(moveCube[m], this.phase1Cubie[this.depth1], this.phase1Cubie[this.depth1 + 1]);
 
-// Solve one cube. Returns { moves: [move numbers], nodes, n1, n2, d1min }.
-// Strategy: reach the phase-1 subgroup at minimal depth, solve phase 2 for
-// an initial solution, then enumerate more subgroup states (depth d1min,
-// d1min+1, d1min+2) and try phase 2 on each new one with an improvement-only
-// depth limit and a per-attempt node cap, keeping the best total, until the
-// cube's node budget is spent.
-function solveCube(cube, budget, opts = {}) {
-  const firstCap = opts.firstCap ?? 1000000;
-  const cap = opts.cap ?? 60000;
-  const maxExtra = opts.maxExtra ?? 2;
-  buildTables();
-  const S = { nodes: 0, n1: 0, n2: 0, budget };
-  const tw0 = twistOf(cube.co); const fl0 = flipOf(cube.eo); const sl0 = sliceOf(cube.ep);
-  if (tw0 === 0 && fl0 === 0 && sl0 === 0 && cornPermOf(cube.cp) === 0 && edgePermOf(cube.ep) === 0 && slicePermOf(cube.ep) === 0) {
-    return { moves: [], nodes: 0, n1: 0, n2: 0, d1min: 0 };
-  }
-  let best = null; let bestLen = 99;
-  let d1min = -1;
-  const triedG1 = new Set();
-  let p1Path = [];
+		this.preMoves[this.preMoveLen - 1] += 2 - this.preMoves[this.preMoveLen - 1] % 3 * 2;
+		ret = this.initPhase2(this.phase1Cubie[this.depth1 + 1]);
+		this.preMoves[this.preMoveLen - 1] += 2 - this.preMoves[this.preMoveLen - 1] % 3 * 2;
+		return ret;
+	}
+	Search.prototype.initPhase2 = function(phase2Cubie) {
+		var p2corn = phase2Cubie.getCPermSym();
+		var p2csym = p2corn & 0xf;
+		p2corn >>= 4;
+		var p2edge = phase2Cubie.getEPermSym();
+		var p2esym = p2edge & 0xf;
+		p2edge >>= 4;
+		var p2mid = phase2Cubie.getMPerm();
+		var prun = Math.max(
+			getPruningMax(EPermCCombPPrunMax, EPermCCombPPrun,
+				p2edge * N_COMB + CCombPConj[(Perm2CombP[p2corn] & 0xff) << 4 | SymMultInv[p2esym][p2csym]]),
+			getPruningMax(MCPermPrunMax, MCPermPrun,
+				p2corn * N_MPERM + MPermConj[p2mid << 4 | p2csym]));
+		var maxDep2 = Math.min(MAX_DEPTH2, this.sol - this.length1);
+		if (prun >= maxDep2) {
+			return prun > maxDep2 ? 2 : 1;
+		}
+		var depth2;
+		for (depth2 = maxDep2 - 1; depth2 >= prun; depth2--) {
+			var ret = this.phase2(p2edge, p2esym, p2corn, p2csym, p2mid, depth2, this.depth1, 10);
+			if (ret < 0) {
+				break;
+			}
+			depth2 -= ret;
+			this.moveSol = [];
+			for (var i = 0; i < this.depth1 + depth2; i++) {
+				this.appendSolMove(this.move[i]);
+			}
+			for (var i = this.preMoveLen - 1; i >= 0; i--) {
+				this.appendSolMove(this.preMoves[i]);
+			}
+			this.sol = this.moveSol.length;
+			this.moveSol = this.solutionToString();
+            if (this.sol <= 14) throw SEARCH_COMPLETE;
+		}
+		if (depth2 != maxDep2 - 1) { //At least one solution has been found.
+			return this.probe >= this.probeMin ? 0 : 1;
+		} else {
+			return 1;
+		}
+	}
+	Search.prototype.phase1 = function(node, maxl, lm) {
+        if (--this.remaining <= 0 && (this.moveSol !== null || this.bounded)) throw SEARCH_COMPLETE;
 
-  // Try phase 2 from a phase-1 state reached by p1Path (move numbers).
-  // `cap` bounds this attempt's nodes; returns true when it improved `best`.
-  function tryPhase2(cubeAfterP1, d1, cap) {
-    const cp = cornPermOf(cubeAfterP1.cp);
-    const ep = edgePermOf(cubeAfterP1.ep);
-    const sp = slicePermOf(cubeAfterP1.ep);
-    const key = cp * 967680 + ep * 24 + sp;
-    if (triedG1.has(key)) return false;
-    triedG1.add(key);
-    const lim = best === null ? 18 : bestLen - d1 - 1;
-    if (lim < 0) return false;
-    if (h2Of(cp, ep, sp) > lim) return false;
-    let res = null;
+		if (maxl == this.depth1 - 1 && (this.firstFilter >> lm & 1) != 0) {
+			return 1;
+		}
+		if (node.prun == 0 && maxl < 5) {
+			if (this.allowShorter || maxl == 0) {
+				this.depth1 -= maxl;
+				var ret = this.initPhase2Pre();
+				this.depth1 += maxl;
+				return ret;
+			} else {
+				return 1;
+			}
+		}
+		for (var axis = 0; axis < 18; axis += 3) {
+			if (axis == lm || axis == lm - 9) {
+				continue;
+			}
+			for (var power = 0; power < 3; power++) {
+				var m = axis + power;
+
+				if (this.isRec && m != this.move[this.depth1 - maxl]) {
+					continue;
+				}
+
+				var prun = this.nodeUD[maxl].doMovePrun(node, m, true);
+				if (prun > maxl) {
+					break;
+				} else if (prun == maxl) {
+					continue;
+				}
+
+				if (USE_CONJ_PRUN) {
+					prun = this.nodeUD[maxl].doMovePrunConj(node, m);
+					if (prun > maxl) {
+						break;
+					} else if (prun == maxl) {
+						continue;
+					}
+				}
+				this.move[this.depth1 - maxl] = m;
+				this.valid1 = Math.min(this.valid1, this.depth1 - maxl);
+				var ret = this.phase1(this.nodeUD[maxl], maxl - 1, axis);
+				if (ret == 0) {
+					return 0;
+				} else if (ret == 2) {
+					break;
+				}
+			}
+		}
+		return 1;
+	}
+	Search.prototype.appendSolMove = function(curMove) {
+		if (this.moveSol.length == 0) {
+			this.moveSol.push(curMove);
+			return;
+		}
+		var axisCur = ~~(curMove / 3);
+		var axisLast = ~~(this.moveSol[this.moveSol.length - 1] / 3);
+		if (axisCur == axisLast) {
+			var pow = (curMove % 3 + this.moveSol[this.moveSol.length - 1] % 3 + 1) % 4;
+			if (pow == 3) {
+				this.moveSol.pop();
+			} else {
+				this.moveSol[this.moveSol.length - 1] = axisCur * 3 + pow;
+			}
+			return;
+		}
+		if (this.moveSol.length > 1 &&
+			axisCur % 3 == axisLast % 3 &&
+			axisCur == ~~(this.moveSol[this.moveSol.length - 2] / 3)) {
+			var pow = (curMove % 3 + this.moveSol[this.moveSol.length - 2] % 3 + 1) % 4;
+			if (pow == 3) {
+				this.moveSol[this.moveSol.length - 2] = this.moveSol[this.moveSol.length - 1];
+				this.moveSol.pop();
+			} else {
+				this.moveSol[this.moveSol.length - 2] = axisCur * 3 + pow;
+			}
+			return;
+		}
+		this.moveSol.push(curMove);
+	}
+	Search.prototype.phase2 = function(edge, esym, corn, csym, mid, maxl, depth, lm) {
+        if (--this.remaining <= 0 && (this.moveSol !== null || this.bounded)) throw SEARCH_COMPLETE;
+
+		if (this.depth1 == 0 && depth == 1 && (this.firstFilter >> ud2std[lm] & 1) != 0) {
+			return -1;
+		}
+		if (edge == 0 && corn == 0 && mid == 0 && (this.preMoveLen > 0 || (this.lastFilter >> ud2std[lm] & 1) == 0)) {
+			return maxl;
+		}
+		var moveMask = ckmv2bit[lm];
+		for (var m = 0; m < 10; m++) {
+			if ((moveMask >> m & 1) != 0) {
+				m += 0x42 >> m & 3;
+				continue;
+			}
+			var midx = MPermMove[mid * N_MOVES2 + m];
+			var cornx = CPermMove[corn * N_MOVES2 + SymMoveUD[csym][m]];
+			var csymx = SymMult[cornx & 0xf][csym];
+			cornx >>= 4;
+			if (getPruningMax(MCPermPrunMax, MCPermPrun,
+					cornx * N_MPERM + MPermConj[midx << 4 | csymx]) >= maxl) {
+				continue;
+			}
+			var edgex = EPermMove[edge * N_MOVES2 + SymMoveUD[esym][m]];
+			var esymx = SymMult[edgex & 0xf][esym];
+			edgex >>= 4;
+			if (getPruningMax(EPermCCombPPrunMax, EPermCCombPPrun,
+					edgex * N_COMB + CCombPConj[(Perm2CombP[cornx] & 0xff) << 4 | SymMultInv[esymx][csymx]]) >= maxl) {
+				continue;
+			}
+			var edgei = getPermSymInv(edgex, esymx, false);
+			var corni = getPermSymInv(cornx, csymx, true);
+			if (getPruningMax(EPermCCombPPrunMax, EPermCCombPPrun,
+					(edgei >> 4) * N_COMB + CCombPConj[(Perm2CombP[corni >> 4] & 0xff) << 4 | SymMultInv[edgei & 0xf][corni & 0xf]]) >= maxl) {
+				continue;
+			}
+
+			var ret = this.phase2(edgex, esymx, cornx, csymx, midx, maxl - 1, depth + 1, m);
+			if (ret >= 0) {
+				this.move[depth] = ud2std[m];
+				return ret;
+			}
+		}
+		return -1;
+	}
+	Search.prototype.solutionToString = function() {
+		var sb = '';
+		var urf = (this.verbose & INVERSE_SOLUTION) != 0 ? (this.urfIdx + 3) % 6 : this.urfIdx;
+		if (urf < 3) {
+			for (var s = 0; s < this.moveSol.length; ++s) {
+				sb += move2str[urfMove[urf][this.moveSol[s]]] + ' ';
+			}
+		} else {
+			for (var s = this.moveSol.length - 1; s >= 0; --s) {
+				sb += move2str[urfMove[urf][this.moveSol[s]]] + ' ';
+			}
+		}
+		return sb;
+	}
+
+	var moveCube = [];
+	var SymCube = [];
+	var SymMult = [];
+	var SymMultInv = [];
+	var SymMove = [];
+	var SymMoveUD = [];
+	var Sym8Move = [];
+	var FlipS2R = [];
+	var FlipR2S = [];
+	var FlipSelfSym = [];
+	var FlipS2RF = [];
+	var TwstS2R = [];
+	var TwstR2S = [];
+	var TwstSelfSym = [];
+	var EPermS2R = [];
+	var EPermR2S = [];
+	var PermSelfSym = [];
+	var Perm2CombP = [];
+	var PermInvEdgeSym = [];
+	var TwstMove = [];
+	var FlipMove = [];
+	var SliceMove = [];
+	var SliceConj = [];
+	var SliceTwstPrun = [];
+	var SliceFlipPrun = [];
+	var TwstFlipPrun = [];
+
+	//phase2
+	var CPermMove = [];
+	var EPermMove = [];
+	var MPermMove = [];
+	var MPermConj = [];
+	var CCombPMove = [];
+	var CCombPConj = [];
+	var MCPermPrun = [];
+	var EPermCCombPPrun = [];
+
+	var TwstFlipPrunMax = 15;
+	var SliceTwstPrunMax = 15;
+	var SliceFlipPrunMax = 15;
+	var MCPermPrunMax = 15;
+	var EPermCCombPPrunMax = 15;
+
+	{ //init move cubes
+		for (var i = 0; i < 18; i++) {
+			moveCube[i] = new CubieCube()
+		}
+		moveCube[0].initCoord(15120, 0, 119750400, 0);
+		moveCube[3].initCoord(21021, 1494, 323403417, 0);
+		moveCube[6].initCoord(8064, 1236, 29441808, 550);
+		moveCube[9].initCoord(9, 0, 5880, 0);
+		moveCube[12].initCoord(1230, 412, 2949660, 0);
+		moveCube[15].initCoord(224, 137, 328552, 137);
+		for (var a = 0; a < 18; a += 3) {
+			for (var p = 0; p < 2; p++) {
+				CubieCube.EdgeMult(moveCube[a + p], moveCube[a], moveCube[a + p + 1]);
+				CubieCube.CornMult(moveCube[a + p], moveCube[a], moveCube[a + p + 1]);
+			}
+		}
+		CubieCube.urf1 = new CubieCube().initCoord(2531, 1373, 67026819, 1367);
+		CubieCube.urf2 = new CubieCube().initCoord(2089, 1906, 322752913, 2040);
+	}
+
+	function initBasic() {
+		//init sym cubes
+		var c = new CubieCube();
+		var d = new CubieCube();
+		var t;
+
+		var f2 = new CubieCube().initCoord(28783, 0, 259268407, 0);
+		var u4 = new CubieCube().initCoord(15138, 0, 119765538, 7);
+		var lr2 = new CubieCube().initCoord(5167, 0, 83473207, 0);
+		for (var i = 0; i < 8; i++) {
+			lr2.ca[i] |= 3 << 4;
+		}
+		for (var i = 0; i < 16; i++) {
+			SymCube[i] = new CubieCube().init(c.ca, c.ea);
+			CubieCube.CornMultFull(c, u4, d);
+			CubieCube.EdgeMult(c, u4, d);
+			c.init(d.ca, d.ea);
+			if (i % 4 == 3) {
+				CubieCube.CornMultFull(c, lr2, d);
+				CubieCube.EdgeMult(c, lr2, d);
+				c.init(d.ca, d.ea);
+			}
+			if (i % 8 == 7) {
+				CubieCube.CornMultFull(c, f2, d);
+				CubieCube.EdgeMult(c, f2, d);
+				c.init(d.ca, d.ea);
+			}
+		}
+
+		// gen sym tables
+		for (var i = 0; i < 16; i++) {
+			SymMult[i] = [];
+			SymMultInv[i] = [];
+			SymMove[i] = [];
+			Sym8Move[i] = [];
+			SymMoveUD[i] = [];
+		}
+		for (var i = 0; i < 16; i++) {
+			for (var j = 0; j < 16; j++) {
+				SymMult[i][j] = i ^ j ^ (0x14ab4 >> j & i << 1 & 2); // SymMult[i][j] = (i ^ j ^ (0x14ab4 >> j & i << 1 & 2)));
+				SymMultInv[SymMult[i][j]][j] = i;
+			}
+		}
+
+		c = new CubieCube();
+		for (var s = 0; s < 16; s++) {
+			for (var j = 0; j < 18; j++) {
+				CubieCube.CornConjugate(moveCube[j], SymMultInv[0][s], c);
+				outloop: for (var m = 0; m < 18; m++) {
+					for (var k = 0; k < 8; k++) {
+						if (moveCube[m].ca[k] != c.ca[k]) {
+							continue outloop;
+						}
+					}
+					SymMove[s][j] = m;
+					SymMoveUD[s][std2ud[j]] = std2ud[m];
+					break;
+				}
+				if (s % 2 == 0) {
+					Sym8Move[j << 3 | s >> 1] = SymMove[s][j];
+				}
+			}
+		}
+
+		// init sym 2 raw tables
+		function initSym2Raw(N_RAW, Sym2Raw, Raw2Sym, SelfSym, coord, setFunc, getFunc) {
+			var N_RAW_HALF = (N_RAW + 1) >> 1;
+			var c = new CubieCube();
+			var d = new CubieCube();
+			var count = 0;
+			var sym_inc = coord >= 2 ? 1 : 2;
+			var conjFunc = coord != 1 ? CubieCube.EdgeConjugate : CubieCube.CornConjugate;
+
+			for (var i = 0; i < N_RAW; i++) {
+				if (Raw2Sym[i] !== undefined) {
+					continue;
+				}
+				setFunc.call(c, i);
+				for (var s = 0; s < 16; s += sym_inc) {
+					conjFunc(c, s, d);
+					var idx = getFunc.call(d);
+					if (USE_TWST_FLIP_PRUN && coord == 0) {
+						FlipS2RF[count << 3 | s >> 1] = idx;
+					}
+					if (coord === 1) twistRaw[count*8+(s>>1)] = idx;
+                    if (idx == i) {
+						SelfSym[count] |= 1 << (s / sym_inc);
+					}
+					Raw2Sym[idx] = (count << 4 | s) / sym_inc;
+				}
+				Sym2Raw[count++] = i;
+			}
+			return count;
+		}
+
+		initSym2Raw(N_FLIP, FlipS2R, FlipR2S, FlipSelfSym, 0, CubieCube.prototype.setFlip, CubieCube.prototype.getFlip);
+		initSym2Raw(N_TWST, TwstS2R, TwstR2S, TwstSelfSym, 1, CubieCube.prototype.setTwst, CubieCube.prototype.getTwst);
+		initSym2Raw(N_PERM, EPermS2R, EPermR2S, PermSelfSym, 2, CubieCube.prototype.setEPerm, CubieCube.prototype.getEPerm);
+
+		var cc = new CubieCube();
+		for (var i = 0; i < N_PERM_SYM; i++) {
+			setNPerm(cc.ea, EPermS2R[i], 8);
+			Perm2CombP[i] = getComb(cc.ea, 0) + getNParity(EPermS2R[i], 8) * 70;
+			c.invFrom(cc);
+			PermInvEdgeSym[i] = EPermR2S[c.getEPerm()];
+		}
+
+		// init coord tables
+		c = new CubieCube();
+		d = new CubieCube();
+		function initSymMoveTable(moveTable, SymS2R, N_SIZE, N_MOVES, setFunc, getFunc, multFunc, ud2std) {
+			for (var i = 0; i < N_SIZE; i++) {
+				setFunc.call(c, SymS2R[i]);
+				for (var j = 0; j < N_MOVES; j++) {
+					multFunc(c, moveCube[ud2std ? ud2std[j] : j], d);
+					moveTable[i * N_MOVES + j] = getFunc.call(d);
+				}
+			}
+		}
+
+		initSymMoveTable(FlipMove, FlipS2R, N_FLIP_SYM, N_MOVES,
+			CubieCube.prototype.setFlip, CubieCube.prototype.getFlipSym, CubieCube.EdgeMult);
+		initSymMoveTable(TwstMove, TwstS2R, N_TWST_SYM, N_MOVES,
+			CubieCube.prototype.setTwst, CubieCube.prototype.getTwstSym, CubieCube.CornMult);
+		initSymMoveTable(EPermMove, EPermS2R, N_PERM_SYM, N_MOVES2,
+			CubieCube.prototype.setEPerm, CubieCube.prototype.getEPermSym, CubieCube.EdgeMult, ud2std);
+		initSymMoveTable(CPermMove, EPermS2R, N_PERM_SYM, N_MOVES2,
+			CubieCube.prototype.setCPerm, CubieCube.prototype.getCPermSym, CubieCube.CornMult, ud2std);
+
+		for (var i = 0; i < N_SLICE; i++) {
+			c.setSlice(i);
+			for (var j = 0; j < N_MOVES; j++) {
+				CubieCube.EdgeMult(c, moveCube[j], d);
+				SliceMove[i * N_MOVES + j] = d.getSlice();
+			}
+			for (var j = 0; j < 16; j += 2) {
+				CubieCube.EdgeConjugate(c, SymMultInv[0][j], d);
+				SliceConj[i << 3 | j >> 1] = d.getSlice();
+			}
+		}
+
+		for (var i = 0; i < N_MPERM; i++) {
+			c.setMPerm(i);
+			for (var j = 0; j < N_MOVES2; j++) {
+				CubieCube.EdgeMult(c, moveCube[ud2std[j]], d);
+				MPermMove[i * N_MOVES2 + j] = d.getMPerm();
+			}
+			for (var j = 0; j < 16; j++) {
+				CubieCube.EdgeConjugate(c, SymMultInv[0][j], d);
+				MPermConj[i << 4 | j] = d.getMPerm();
+			}
+		}
+
+		for (var i = 0; i < N_COMB; i++) {
+			c.setCComb(i % 70);
+			for (var j = 0; j < N_MOVES2; j++) {
+				CubieCube.CornMult(c, moveCube[ud2std[j]], d);
+				CCombPMove[i * N_MOVES2 + j] = d.getCComb() + 70 * ((0xA5 >> j & 1) ^ ~~(i / 70));
+			}
+			for (var j = 0; j < 16; j++) {
+				CubieCube.CornConjugate(c, SymMultInv[0][j], d);
+				CCombPConj[i << 4 | j] = d.getCComb() + 70 * ~~(i / 70);
+			}
+		}
+	}
+
+	//init pruning tables
+	var InitPrunProgress = -1;
+
+	function initRawSymPrun(PrunTable, N_RAW, N_SYM, RawMove, RawConj, SymMove, SelfSym, PrunFlag) {
+		var SYM_SHIFT = PrunFlag & 0xf;
+		var SYM_E2C_MAGIC = ((PrunFlag >> 4) & 1) == 1 ? 0x00DDDD00 : 0x00000000;
+		var IS_PHASE2 = ((PrunFlag >> 5) & 1) == 1;
+		var INV_DEPTH = PrunFlag >> 8 & 0xf;
+		var MAX_DEPTH = PrunFlag >> 12 & 0xf;
+		var MIN_DEPTH = PrunFlag >> 16 & 0xf;
+
+		var SYM_MASK = (1 << SYM_SHIFT) - 1;
+		var ISTFP = RawMove == null;
+		var N_SIZE = N_RAW * N_SYM;
+		var N_MOVES = IS_PHASE2 ? 10 : 18;
+		var NEXT_AXIS_MAGIC = N_MOVES == 10 ? 0x42 : 0x92492;
+
+		var depth = getPruning(PrunTable, N_SIZE) - 1;
+
+		if (depth == -1) {
+			for (var i = 0; i < (N_SIZE >> 3) + 1; i++) {
+				PrunTable[i] = -1;
+			}
+			setPruning(PrunTable, 0, 0 ^ 0xf);
+			depth = 0;
+		} else {
+			setPruning(PrunTable, N_SIZE, 0xf ^ (depth + 1));
+		}
+
+		var SEARCH_DEPTH = PARTIAL_INIT_LEVEL > 0 ?
+			Math.min(Math.max(depth + 1, MIN_DEPTH), MAX_DEPTH) : MAX_DEPTH;
+
+		while (depth < SEARCH_DEPTH) {
+			var inv = depth > INV_DEPTH;
+			var select = inv ? 0xf : depth;
+			var selArrMask = select * 0x11111111;
+			var check = inv ? depth : 0xf;
+			depth++;
+			InitPrunProgress++;
+			var xorVal = depth ^ 0xf;
+			var done = 0;
+			var val = 0;
+			for (var i = 0; i < N_SIZE; i++, val >>= 4) {
+				if ((i & 7) == 0) {
+					val = PrunTable[i >> 3];
+					if (!hasZero(val ^ selArrMask)) {
+						i += 7;
+						continue;
+					}
+				}
+				if ((val & 0xf) != select) {
+					continue;
+				}
+				var raw = i % N_RAW;
+				var sym = ~~(i / N_RAW);
+				var flip = 0,
+					fsym = 0;
+				if (ISTFP) {
+					flip = FlipR2S[raw];
+					fsym = flip & 7;
+					flip >>= 3;
+				}
+
+				for (var m = 0; m < N_MOVES; m++) {
+					var symx = SymMove[sym * N_MOVES + m];
+					var rawx;
+					if (ISTFP) {
+						rawx = FlipS2RF[
+							FlipMove[flip * N_MOVES + Sym8Move[m << 3 | fsym]] ^
+							fsym ^ (symx & SYM_MASK)];
+					} else {
+						rawx = RawConj[RawMove[raw * N_MOVES + m] << SYM_SHIFT | symx & SYM_MASK];
+					}
+					symx >>= SYM_SHIFT;
+					var idx = symx * N_RAW + rawx;
+					var prun = getPruning(PrunTable, idx);
+					if (prun != check) {
+						if (prun < depth - 1) {
+							m += NEXT_AXIS_MAGIC >> m & 3;
+						}
+						continue;
+					}
+					done++;
+					if (inv) {
+						setPruning(PrunTable, i, xorVal);
+						break;
+					}
+					setPruning(PrunTable, idx, xorVal);
+					for (var j = 1, selfSym = SelfSym[symx];
+							(selfSym >>= 1) != 0; j++) {
+						if ((selfSym & 1) != 1) {
+							continue;
+						}
+						var idxx = symx * N_RAW;
+						if (ISTFP) {
+							idxx += FlipS2RF[FlipR2S[rawx] ^ j];
+						} else {
+							idxx += RawConj[rawx << SYM_SHIFT | (j ^ (SYM_E2C_MAGIC >> (j << 1) & 3))];
+						}
+						if (getPruning(PrunTable, idxx) == check) {
+							setPruning(PrunTable, idxx, xorVal);
+							done++;
+						}
+					}
+				}
+			}
+			// console.log(depth, done, InitPrunProgress);
+		}
+		setPruning(PrunTable, N_SIZE, (depth + 1) ^ 0xf);
+		return depth + 1;
+	}
+
+	function doInitPrunTables(targetProgress) {
+		if (USE_TWST_FLIP_PRUN) {
+			TwstFlipPrunMax = initRawSymPrun(
+				TwstFlipPrun, N_FLIP, N_TWST_SYM,
+				null, null,
+				TwstMove, TwstSelfSym, 0x19603
+			);
+		}
+		if (InitPrunProgress > targetProgress) {
+			return;
+		}
+		SliceTwstPrunMax = initRawSymPrun(
+			SliceTwstPrun, N_SLICE, N_TWST_SYM,
+			SliceMove, SliceConj,
+			TwstMove, TwstSelfSym, 0x69603
+		);
+		if (InitPrunProgress > targetProgress) {
+			return;
+		}
+		SliceFlipPrunMax = initRawSymPrun(
+			SliceFlipPrun, N_SLICE, N_FLIP_SYM,
+			SliceMove, SliceConj,
+			FlipMove, FlipSelfSym, 0x69603
+		);
+		if (InitPrunProgress > targetProgress) {
+			return;
+		}
+		MCPermPrunMax = initRawSymPrun(
+			MCPermPrun, 24, N_PERM_SYM,
+			MPermMove, MPermConj,
+			CPermMove, PermSelfSym, 0x8ea34
+		);
+		if (InitPrunProgress > targetProgress) {
+			return;
+		}
+		EPermCCombPPrunMax = initRawSymPrun(
+			EPermCCombPPrun, N_COMB, N_PERM_SYM,
+			CCombPMove, CCombPConj,
+			EPermMove, PermSelfSym, 0x7d824
+		);
+	}
+
+	function initPrunTables() {
+		if (InitPrunProgress < 0) {
+			initBasic();
+			InitPrunProgress = 0;
+		}
+		if (InitPrunProgress == 0) {
+			doInitPrunTables(99);
+		} else if (InitPrunProgress < 54) {
+			doInitPrunTables(InitPrunProgress);
+		} else {
+			return true;
+		}
+		return false;
+	}
+
+	
+	return {
+		Search: Search,
+        inverse(facelets) {
+            const state = new CubieCube();
+            state.fromFacelet(facelets);
+            return new CubieCube().invFrom(state).toFaceCube();
+        },
+        shifted(facelets, move) {
+            const cube = new CubieCube();
+            cube.fromFacelet(facelets);
+            const out = new CubieCube();
+            CubieCube.CornMult(cube, moveCube[move], out);
+            CubieCube.EdgeMult(cube, moveCube[move], out);
+            return out.toFaceCube();
+        },
+		initFull: function() {
+			PARTIAL_INIT_LEVEL = 0;
+			initPrunTables();
+            expandPhaseOne();
+		},
+		INVERSE_SOLUTION: INVERSE_SOLUTION
+	}
+})();
+
+
+// Complete a primary solve before honoring the improvement budget. Optional
+// passes have independent caps and may return null without losing the incumbent.
+const input = process.env.MAKEFUN_INPUT_DIR ?? '/input';
+const output = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+
+function solve(state, budget, limit = 30) {
+    const search = new min2phase.Search();
+    search.remaining = budget;
+    search.bounded = limit < 30;
+    let solution;
     try {
-      res = searchPhase2(S, cp, ep, sp, lim, cap);
-    } catch (err) {
-      if (err === SKIP) return false;
-      throw err;
+        solution = search.solution(state, limit, Infinity, Infinity, 0);
+    } catch (error) {
+        if (error !== SEARCH_COMPLETE) throw error;
+        solution = search.moveSol;
     }
-    if (res !== null) {
-      const total = p1Path.concat(res.map((k) => P2[k]));
-      if (total.length < bestLen) { best = total; bestLen = total.length; return true; }
-    }
-    return false;
-  }
-
-  // Phase-1 DFS. Calls onG1(depth) at every subgroup state; onG1 returns
-  // false to keep enumerating, true to stop the whole search.
-  function dfs1(tw, fl, sl, depth, maxDepth, prevFace, onG1) {
-    if (++S.nodes > S.budget) throw ABORT;
-    S.n1++;
-    if (h1Of(tw, fl, sl) === 0) {
-      const cubeAfter = applyMoves(cube, p1Path);
-      return onG1(depth, cubeAfter);
-    }
-    if (depth >= maxDepth) return false;
-    if (depth + h1Of(tw, fl, sl) > maxDepth) return false;
-    for (let m = 0; m < 18; m++) {
-      const face = (m / 3) | 0;
-      if (faceBlocked(prevFace, face)) continue;
-      p1Path.push(m);
-      const stop = dfs1(T.twistMove[tw * 18 + m], T.flipMove[fl * 18 + m], T.sliceMove[sl * 18 + m], depth + 1, maxDepth, face, onG1);
-      p1Path.pop();
-      if (stop) return true;
-      if (S.nodes > S.budget) throw ABORT;
-    }
-    return false;
-  }
-
-  const h1 = h1Of(tw0, fl0, sl0);
-  const runStages = () => {
-    // Stage 1: minimal phase-1 depth, first subgroup state, phase 2 up to 18.
-    let firstPath = null;
-    for (let d = h1; d <= 13; d++) {
-      p1Path = [];
-      const found = dfs1(tw0, fl0, sl0, 0, d, -1, (depth) => { d1min = depth; firstPath = p1Path.slice(); return true; });
-      if (found) break;
-      if (S.nodes > S.budget) throw ABORT;
-    }
-    if (d1min < 0 || firstPath === null) throw ABORT;
-    {
-      p1Path = firstPath.slice();
-      const cubeAfter = applyMoves(cube, p1Path);
-      tryPhase2(cubeAfter, d1min, firstCap);
-    }
-    // Stage 2: enumerate more subgroup states, trying phase 2 on each new
-    // one, until the budget is spent or the solution is near-optimal. This
-    // runs even when stage 1 found nothing yet (lim is then 18).
-    for (let d = d1min; d <= d1min + maxExtra && bestLen > 16; d++) {
-      p1Path = [];
-      dfs1(tw0, fl0, sl0, 0, d, -1, (depth, cubeAfter) => {
-        tryPhase2(cubeAfter, depth, cap);
-        return false; // keep enumerating
-      });
-      if (S.nodes > S.budget) throw ABORT;
-    }
-  };
-
-  try {
-    runStages();
-  } catch (err) {
-    if (err !== ABORT) throw err;
-    // Budget spent: fall through with the best solution found so far.
-  }
-
-  if (best === null) {
-    // Emergency fallback: a fresh large budget, first subgroup state, phase 2
-    // to depth 18. Deterministic; in practice never reached.
-    S.nodes = 0; S.n1 = 0; S.n2 = 0; S.budget = 20000000;
-    best = null; bestLen = 99; d1min = -1; triedG1.clear();
-    try {
-      runStages();
-    } catch (err2) {
-      if (err2 !== ABORT) throw err2;
-    }
-    if (best === null) throw new Error('no solution found');
-  }
-  return { moves: best, nodes: S.nodes, n1: S.n1, n2: S.n2, d1min };
+    if (solution === null || solution.startsWith('Error')) return null;
+    return solution.trim().split(/\s+/).filter(Boolean);
 }
 
+function inverseTurn(turn) {
+    if (turn.endsWith('2')) return turn;
+    return turn.endsWith("'") ? turn[0] : turn + "'";
+}
 
-// ---- Entry point ----------------------------------------------------------
-const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
-const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-const NODES_PER_CUBE = 10000000;
+function prependTurn(face, turns, rest) {
+    const suffix = ['', '', '2', "'"];
+    if (!rest.length || rest[0][0] !== face) return [face + suffix[turns], ...rest];
+    const nextPower = rest[0].endsWith("'") ? 3 : rest[0].endsWith("2") ? 2 : 1;
+    const power = (turns + nextPower) % 4;
+    return power ? [face + suffix[power], ...rest.slice(1)] : rest.slice(1);
+}
 
-for (const id of readdirSync(INPUT_DIR).sort()) {
-  const text = readFileSync(join(INPUT_DIR, id, 'cube.txt'), 'utf8').trim();
-  const cube = cubeFromFacelets(text);
-  let line;
-  if (cube === null) {
-    line = ''; // unparseable input: answer empty (0 points) rather than failing the run
-  } else {
-    const { moves } = solveCube(cube, NODES_PER_CUBE, { cap: 200000, firstCap: 1000000, maxExtra: 2 });
-    line = moves.map(moveName).join(' ');
-  }
-  mkdirSync(join(OUTPUT_DIR, id), { recursive: true });
-  writeFileSync(join(OUTPUT_DIR, id, 'solution.txt'), line + String.fromCharCode(10));
+function solveInstance(facelets) {
+    let best = solve(facelets, 3500000);
+    if (!best) throw new Error('Primary search failed');
+    const inverse = min2phase.inverse(facelets);
+    for (let move = 0; move < 18 && best.length > 16; move++) {
+        for (const reversed of [false, true]) {
+            if (best.length <= 16) break;
+            const shifted = min2phase.shifted(reversed ? inverse : facelets, move);
+            const rest = solve(shifted, 65000, best.length - 2);
+            if (!rest) continue;
+            const answer = prependTurn('URFDLB'[Math.floor(move / 3)], move % 3 + 1, rest);
+            if (answer.length < best.length) best = reversed ? answer.reverse().map(inverseTurn) : answer;
+        }
+    }
+    return best.join(' ');
+}
+
+min2phase.initFull();
+for (const id of readdirSync(input).sort()) {
+    const state = readFileSync(join(input, id, 'cube.txt'), 'utf8').trim();
+    const answer = solveInstance(state);
+    mkdirSync(join(output, id), {recursive: true});
+    writeFileSync(join(output, id, 'solution.txt'), answer + '\n');
 }
